@@ -1,5 +1,6 @@
 name: "sod-calc-generator"
 title: "施工组织设计计算书生成器"
+version: "1.2"
 description: "生成施工组织设计中的脚手架、模板工程计算书和三跨连续梁支座反力，配范文风格工程线图；换城市换图纸可复用，1# 宿舍楼有已知答案回归测试。"
 category: "Work and knowledge"
 include_in_prompt: false
