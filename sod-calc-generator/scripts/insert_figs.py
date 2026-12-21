@@ -9,12 +9,26 @@ import sys
 from tencent_docx import Document
 from tencent_docx.shared import Pt
 
-# 占位标记 -> manifest 中需要插入的图（按 caption 关键词匹配）
+# 占位标记 -> manifest 中需要插入的图（按 caption 关键词匹配）。
+# 每项为 (包含关键词, 排除关键词)：梁底模板的图题与板模板图题有重叠子串
+# （如“面板挠度图”同时出现在“板模板面板挠度图”里），用排除词区分。
 GROUPS = {
-    "@@FIG_SCAFFOLD@@": ["脚手架立面"],
-    "@@FIG_FACE@@": ["面板计算简图", "面板弯矩图"],
-    "@@FIG_SEC@@": ["次楞计算简图", "次楞弯矩图"],
-    "@@FIG_BEAM@@": ["三等跨连续梁计算简图", "支座反力图", "三等跨连续梁弯矩图"],
+    "@@FIG_SCAFFOLD@@": [("脚手架立面", None)],
+    "@@FIG_RAIL_LONG@@": [("纵向水平杆计算简图", None), ("纵向水平杆弯矩图", None),
+                          ("纵向水平杆剪力图", None), ("纵向水平杆挠度图", None)],
+    "@@FIG_RAIL_CROSS@@": [("横向水平杆计算简图", None), ("横向水平杆弯矩图", None),
+                           ("横向水平杆挠度图", None)],
+    "@@FIG_FACE@@": [("面板计算简图", "板模板"), ("面板弯矩图", "板模板"),
+                     ("面板剪力图", None), ("面板挠度图", "板模板")],
+    "@@FIG_SEC@@": [("次楞计算简图", "板模板"), ("次楞弯矩图", "板模板"),
+                    ("次楞剪力图", None), ("次楞挠度图", "板模板")],
+    "@@FIG_COL_FACE@@": [("柱模板面板弯矩图", None)],
+    "@@FIG_COL_SEC@@": [("柱模板次楞弯矩图", None)],
+    "@@FIG_COL_HOOP@@": [("柱箍弯矩图", None)],
+    "@@FIG_SLAB_FACE@@": [("板模板面板弯矩图", None), ("板模板面板挠度图", None)],
+    "@@FIG_SLAB_SEC@@": [("板模板次楞弯矩图", None), ("板模板次楞挠度图", None)],
+    "@@FIG_BEAM@@": [("三等跨连续梁计算简图", None), ("支座反力图", None),
+                     ("三等跨连续梁弯矩图", None)],
 }
 
 
@@ -43,10 +57,11 @@ def main():
         if anchor is None:
             print("[跳过] 未找到占位", marker)
             continue
-        # 找要插入的图（按关键词顺序）
+        # 找要插入的图（按关键词顺序；排除词命中的不算）
         figs = []
-        for key in keys:
-            found = [m for m in manifest if key in m["caption"]]
+        for key, exclude in keys:
+            found = [m for m in manifest
+                     if key in m["caption"] and (exclude is None or exclude not in m["caption"])]
             if found:
                 figs.append(found[0])
         cur = anchor
