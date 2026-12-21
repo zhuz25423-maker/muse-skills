@@ -1,0 +1,5 @@
+name: "small-tool-dev"
+title: "小工具开发流程"
+description: "Build a small public web tool the 笔耕 way: opinions first, Cloudflare Worker plus custom domain and Beijing backup, GitHub staging sync, and a backup package."
+category: "Work and knowledge"
+include_in_prompt: false
