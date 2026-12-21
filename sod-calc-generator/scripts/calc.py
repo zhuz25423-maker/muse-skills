@@ -2,6 +2,7 @@
 """
 施工组织设计计算核心（参数化版）
 按国家规范公式计算：落地式双排脚手架、梁底模板支撑体系、三等跨连续梁支座反力。
+v1.2 新增：纵向/横向水平杆 + 扣件抗滑移、柱模板、楼板模板；γ0 显式参数；修复城市字段 bug。
 输入 params.json，输出 results.json。数值与品茗/GMJ 安全计算软件等效。
 
 用法：
@@ -11,6 +12,7 @@
     JGJ 130-2011 扣件式钢管脚手架安全技术规范
     JGJ 162-2008 建筑施工模板安全技术规范
     GB 50009-2012 建筑结构荷载规范（风压/雪压）
+    GB 51210-2016 建筑施工脚手架安全技术统一标准
 """
 import json
 import math
@@ -168,6 +170,82 @@ def calc_scaffold(p):
     }
 
 
+def calc_scaffold_rails(p):
+    """脚手架纵向/横向水平杆 + 扣件抗滑移（JGJ130-2011 第 5.2.4 条）
+
+    口径（2026-12-21 按已核实的 1# 验算 §3.2/§3.3，对齐范文附录 E）：
+    - 纵杆：三跨连续梁。q = γG×(g + gK1×lb/(n+1)) + γQ×((QK1+QK2)×lb/(n+1))，
+      n=横杆上纵杆根数（默认 2）；Mmax=0.1·q·la²；挠度 qk=g+gK1·lb/(n+1)（仅永久荷载），
+      ν=0.677·qk·la⁴/(100EI) ≤ min(la/150,10)；支座反力 V=1.1·q·la，VK=1.1·qk·la。
+    - 横杆：简支梁，跨度 lb，两根纵杆集中力 F=V 作用于三等分点 a=lb/3，
+      另计自重 q=γG·g；Mmax=F·a+q·lb²/8；挠度 ν=FK·a·(3l²−4a²)/(24EI)，FK=VK；
+      支座反力 R=F+q·lb/2（1# 验算略去自重项取 R=V，差 0.02kN 以内）。
+    - 扣件抗滑：R=V（纵杆）/ R（横杆）≤ Rc=8kN（单扣件）。
+    - 注意：范文横杆支座反力 Vmax=3.531≈2V（品茗口径，疑为两侧纵杆反力合计），
+      与弯矩模型不一致，1# 口径取单侧支座反力，未采用范文值。
+    """
+    E = 206000.0
+    la, lb = p["la"], p["lb"]
+    g = STEEL["gk_per_m"]
+    gK1 = p.get("q_board", 0.10)
+    n = p.get("n_rail_long", 2)
+    qk1 = p.get("q_live", 3.0)
+    qk2 = p.get("q_live2", 0.0)
+    gG, gQ = 1.2, 1.4
+    W, I = STEEL["W"], STEEL["I"]
+    f = STEEL["f"]
+
+    # 纵向水平杆
+    q_long = gG * (g + gK1 * lb / (n + 1)) + gQ * ((qk1 + qk2) * lb / (n + 1))
+    qk_long = g + gK1 * lb / (n + 1)
+    M_long = 0.1 * q_long * la * la
+    sig_long = M_long * 1e6 / W
+    nu_long = 0.677 * qk_long * (la * 1000) ** 4 / (100 * E * I)
+    lim_long = min(la * 1000 / 150, 10.0)
+    V_long = 1.1 * q_long * la
+    VK_long = 1.1 * qk_long * la
+    # 三跨连续梁弯矩系数：端跨跨中 0.08ql²，支座 −0.1ql²，中跨跨中 0.025ql²
+    M_long_end = 0.08 * q_long * la * la
+    M_long_neg = -0.1 * q_long * la * la
+    M_long_mid = 0.025 * q_long * la * la
+
+    # 横向水平杆（简支梁，两集中力 F 于三等分点）
+    F = V_long
+    FK = VK_long
+    a = lb / 3
+    q_cross = gG * g
+    M_cross = F * a + q_cross * lb * lb / 8
+    sig_cross = M_cross * 1e6 / W
+    # 挠度：FK 为 kN，须 ×1000 化为 N（ν 单位 mm）；1# 验算值 0.24mm
+    nu_cross = FK * 1000 * (a * 1000) * (3 * (lb * 1000) ** 2 - 4 * (a * 1000) ** 2) / (24 * E * I)
+    lim_cross = min(lb * 1000 / 150, 10.0)
+    R_cross = F + q_cross * lb / 2
+
+    checks = {
+        "纵杆抗弯": {"值": round(sig_long, 1), "限值": f, "满足": sig_long <= f},
+        "纵杆挠度": {"值": round(nu_long, 2), "限值": round(lim_long, 1), "满足": nu_long <= lim_long},
+        "横杆抗弯": {"值": round(sig_cross, 1), "限值": f, "满足": sig_cross <= f},
+        "横杆挠度": {"值": round(nu_cross, 2), "限值": round(lim_cross, 1), "满足": nu_cross <= lim_cross},
+        "扣件抗滑_纵杆": {"值": round(V_long, 3), "限值": 8.0, "满足": V_long <= 8.0},
+        "扣件抗滑_横杆": {"值": round(R_cross, 3), "限值": 8.0, "满足": R_cross <= 8.0},
+    }
+    return {
+        "参数": {"la": la, "lb": lb, "纵杆根数n": n, "脚手板自重": gK1,
+                 "施工荷载QK1": qk1, "施工荷载QK2": qk2},
+        "纵杆": {"q": round(q_long, 3), "qk": round(qk_long, 3),
+                 "M_kNm": round(M_long, 3), "M_端跨": round(M_long_end, 3),
+                 "M_支座": round(M_long_neg, 3), "M_中跨": round(M_long_mid, 3),
+                 "sigma": round(sig_long, 1), "nu": round(nu_long, 2),
+                 "lim": round(lim_long, 1), "V": round(V_long, 3), "VK": round(VK_long, 3)},
+        "横杆": {"F": round(F, 3), "FK": round(FK, 3), "a_m": round(a, 3),
+                 "q_self": round(q_cross, 3), "M_kNm": round(M_cross, 3),
+                 "sigma": round(sig_cross, 1), "nu": round(nu_cross, 2),
+                 "lim": round(lim_cross, 1), "R": round(R_cross, 3)},
+        "检查": checks,
+        "结论": "全部满足" if all(c["满足"] for c in checks.values()) else "存在不满足项，需调整方案",
+    }
+
+
 def calc_formwork(p):
     """梁底模板支撑体系验算"""
     f = STEEL["f"]
@@ -184,6 +262,9 @@ def calc_formwork(p):
     q_live = p.get("form_q_live", 2.5)
     g_board = p.get("g_board", 0.35)
     deflect_div = p.get("deflect_div", 250)
+    # 结构重要性系数 γ0（范文：梁模板 γ0=1，板模板 γ0=1.1；默认 1.0 不改变现有数值）。
+    # γ0 只乘承载力验算的应力（σ=γ0·M/W、σ=γ0·N/(φA)），挠度不乘。
+    gamma0 = p.get("gamma0", 1.0)
 
     G = g_board + gamma_c * hb / 1000 + gamma_s * hb / 1000
     q_design = 1.2 * G + 1.4 * q_live
@@ -223,25 +304,293 @@ def calc_formwork(p):
     sig_col = N_col * 1000 / (ph * A_steel)
 
     checks = {
-        "面板抗弯": {"值": round(sig_face, 2), "限值": fm_board, "满足": sig_face <= fm_board},
+        "面板抗弯": {"值": round(gamma0 * sig_face, 2), "限值": fm_board, "满足": gamma0 * sig_face <= fm_board},
         "面板挠度": {"值": round(nu_face, 3), "限值": round(lim_face, 3), "满足": nu_face <= lim_face},
-        "次楞抗弯": {"值": round(sig_sec, 2), "限值": fm_sec, "满足": sig_sec <= fm_sec},
+        "次楞抗弯": {"值": round(gamma0 * sig_sec, 2), "限值": fm_sec, "满足": gamma0 * sig_sec <= fm_sec},
         "次楞挠度": {"值": round(nu_sec, 3), "限值": round(lim_sec, 3), "满足": nu_sec <= lim_sec},
-        "主楞抗弯": {"值": round(sig_main, 1), "限值": f, "满足": sig_main <= f},
-        "立杆稳定": {"值": round(sig_col, 1), "限值": f, "满足": sig_col <= f},
+        "主楞抗弯": {"值": round(gamma0 * sig_main, 1), "限值": f, "满足": gamma0 * sig_main <= f},
+        "立杆稳定": {"值": round(gamma0 * sig_col, 1), "限值": f, "满足": gamma0 * sig_col <= f},
     }
     return {
         "参数": {"梁截面": f"{b}×{hb}mm", "支架高": H_support, "立杆间距": f"{la}×{lb}m",
-                 "步距": h_step, "面板厚": board_t, "次楞间距": sec_s},
+                 "步距": h_step, "面板厚": board_t, "次楞间距": sec_s, "gamma0": gamma0},
         "荷载": {"G": round(G, 2), "q_design": round(q_design, 2), "qk": round(qk, 2)},
         "面板": {"M_kNm": round(M_face, 4), "W_mm3": round(W_face), "I_mm4": round(I_face),
-                 "sigma": round(sig_face, 2), "nu": round(nu_face, 3), "lim": round(lim_face, 3)},
+                 "sigma": round(gamma0 * sig_face, 2), "nu": round(nu_face, 3), "lim": round(lim_face, 3)},
         "次楞": {"q": round(q_sec, 3), "M_kNm": round(M_sec, 4), "W_mm3": round(W_sec),
-                 "span_mm": round(l_sec * 1000), "sigma": round(sig_sec, 2),
+                 "span_mm": round(l_sec * 1000), "sigma": round(gamma0 * sig_sec, 2),
                  "nu": round(nu_sec, 3), "lim": round(lim_sec, 3)},
-        "主楞": {"q": round(q_main, 3), "M_kNm": round(M_main, 4), "sigma": round(sig_main, 1)},
+        "主楞": {"q": round(q_main, 3), "M_kNm": round(M_main, 4), "sigma": round(gamma0 * sig_main, 1)},
         "立杆": {"N": round(N_col, 2), "l0": round(l0), "lambda": round(lam, 1),
-                 "phi": round(ph, 3), "sigma": round(sig_col, 1)},
+                 "phi": round(ph, 3), "sigma": round(gamma0 * sig_col, 1)},
+        "检查": checks,
+        "结论": "全部满足" if all(c["满足"] for c in checks.values()) else "存在不满足项，需调整方案",
+    }
+
+
+def calc_column_formwork(p):
+    """柱模板验算（范文附录 F 柱模板一节 + 已核实的 1# 验算 §4.4）
+
+    口径：
+    - 侧压力：F1=0.28·γc·t0·β·√V，F2=γc·H，G4k=min(F1,F2)；
+      设计值 S=γ0·(1.35·0.9·G4k+1.4·0.9·Q2k)（γ0=1 默认；0.9 为荷载调整系数，
+      范文 α=Ψcj=0.9，1# 同式）；标准值 Sk=G4k。t0 默认 5.71h（20℃，200/(T+15)）。
+    - 面板：按范文取简支梁（1# 取三跨连续 0.1 系数，应力低 20%，此处取保守的简支），
+      跨度=次楞间距；σ=M/W 不乘 γ0（范文写法）；挠度按 Sk。
+    - 次楞：三跨连续梁，跨度=柱箍间距；线荷载 q=S×次楞间距（1# 口径；
+      范文 q=(L/(m−1))·S 只在其 200mm 柱、m=2 时与次楞间距相等，大柱按次楞间距取）；
+      M=0.1·q·l²，Vmax=0.6·q·l，τ=V·S0/(I·b)，ν=0.677·qk·l⁴/(100EI)，Rmax=1.1·q·l。
+    - 柱箍：双钢管简支梁（1# 口径），q=S×柱箍间距；计算跨度 s 默认按范文公式
+      s=(边长+(次楞高+48)×2)/(对拉螺栓根数+1)，可由 hoop_span_mm 覆盖
+      （1# 500×500 柱取 0.6m，比公式值 0.398m 保守）；M=q·s²/8，Vmax=q·s/2，
+      τ=V·S0/(I·b)（S0=6080mm³，I=2×107800，b=120mm，范文值），ν=5·qk·s⁴/(384EI)。
+    - 对拉螺栓：按 1# 已核实口径取 tributary 法 N=S×柱箍间距×柱边长/每边根数
+      （范文取柱箍支座反力 max(Rmax1,Rmax2)，两者模型不同，见 formulas.md）。
+    """
+    gamma_c = p.get("gamma_c", 24.0)
+    L, B = p["col_L"], p["col_B"]            # 柱边长/边宽 mm
+    H = p["col_H"]                            # 柱高 m
+    sec_s = p.get("sec_s", 200)               # 次楞间距 mm
+    hoop_b = p.get("hoop_spacing", 500)       # 柱箍间距 mm
+    bolt_cap = p.get("bolt_cap", 17.8)        # 对拉螺栓容许拉力 kN（M14）
+    bolts = p.get("bolts_per_side", 1)
+    gamma0 = p.get("gamma0", 1.0)             # 只进 S 公式，不进强度式（范文）
+    t0 = p.get("t0", 5.71)
+    pour_v = p.get("pour_v", 2.0)
+    beta = p.get("beta", 1.0)
+    q2k = p.get("q2k", 2.0)                   # 下料水平荷载 kN/m²
+    board_t = p.get("board_t", 18)
+    fm_board, E_board = p.get("fm_board", 15.0), p.get("E_board", 6000)
+    sec_w, sec_h = p.get("sec_w", 50), p.get("sec_h", 100)
+    fm_sec, E_sec = p.get("fm_sec", 13.0), p.get("E_sec", 9000)
+    deflect_div = p.get("deflect_div", 250)
+    E_steel = 206000.0
+
+    F1 = 0.28 * gamma_c * t0 * beta * math.sqrt(pour_v)
+    F2 = gamma_c * H
+    G4k = min(F1, F2)
+    S = gamma0 * (1.35 * 0.9 * G4k + 1.4 * 0.9 * q2k)
+    Sk = G4k
+
+    # 面板：简支梁，取 1m 宽板带，跨度=次楞间距
+    s_m = sec_s / 1000
+    M_face = S * s_m * s_m / 8
+    W_face = 1000 * board_t ** 2 / 6
+    I_face = 1000 * board_t ** 3 / 12
+    sig_face = M_face * 1e6 / W_face
+    nu_face = 5 * Sk * sec_s ** 4 / (384 * E_board * I_face)
+    lim_face = sec_s / deflect_div
+
+    # 次楞：三跨连续梁，跨度=柱箍间距
+    q_sec = S * s_m
+    qk_sec = Sk * s_m
+    l_sec = hoop_b / 1000
+    M_sec = 0.1 * q_sec * l_sec * l_sec
+    W_sec = sec_w * sec_h ** 2 / 6
+    I_sec = sec_w * sec_h ** 3 / 12
+    S0_sec = sec_w * sec_h ** 2 / 8
+    sig_sec = M_sec * 1e6 / W_sec
+    V_sec = 0.6 * q_sec * l_sec
+    tau_sec = V_sec * 1000 * S0_sec / (I_sec * sec_w)
+    nu_sec = 0.677 * qk_sec * (hoop_b) ** 4 / (100 * E_sec * I_sec)
+    lim_sec = hoop_b / deflect_div
+    R_sec = 1.1 * q_sec * l_sec
+
+    # 柱箍：长边/短边分别算，取不利者
+    W_hoop = 2 * STEEL["W"]
+    I_hoop = 2 * STEEL["I"]
+    S0_hoop = 6080.0
+    b_hoop = 120.0
+    q_hoop = S * hoop_b / 1000
+    qk_hoop = Sk * hoop_b / 1000
+    hoop = {}
+    for name, side in (("长边", L), ("短边", B)):
+        s_mm = p.get("hoop_span_mm") or (side + (sec_h + 48) * 2) / (bolts + 1)
+        s = s_mm / 1000
+        M_hp = q_hoop * s * s / 8
+        sig_hp = M_hp * 1e6 / W_hoop
+        V_hp = q_hoop * s / 2
+        tau_hp = V_hp * 1000 * S0_hoop / (I_hoop * b_hoop)
+        nu_hp = 5 * qk_hoop * s_mm ** 4 / (384 * E_steel * I_hoop)
+        lim_hp = s_mm / deflect_div
+        hoop[name] = {"span_mm": round(s_mm), "M_kNm": round(M_hp, 3),
+                      "sigma": round(sig_hp, 1), "V_kN": round(V_hp, 2),
+                      "tau": round(tau_hp, 2), "nu": round(nu_hp, 3),
+                      "lim": round(lim_hp, 3), "Rmax": round(V_hp, 2)}
+    worst = max(hoop.values(), key=lambda d: d["sigma"])
+
+    # 对拉螺栓：tributary 法（1# 口径）
+    N_bolt = S * (hoop_b / 1000) * (max(L, B) / 1000) / bolts
+
+    checks = {
+        "面板抗弯": {"值": round(sig_face, 2), "限值": fm_board, "满足": sig_face <= fm_board},
+        "面板挠度": {"值": round(nu_face, 3), "限值": round(lim_face, 3), "满足": nu_face <= lim_face},
+        "次楞抗弯": {"值": round(sig_sec, 2), "限值": fm_sec, "满足": sig_sec <= fm_sec},
+        "次楞抗剪": {"值": round(tau_sec, 2), "限值": 2.0, "满足": tau_sec <= 2.0},
+        "次楞挠度": {"值": round(nu_sec, 3), "限值": round(lim_sec, 3), "满足": nu_sec <= lim_sec},
+        "柱箍抗弯": {"值": worst["sigma"], "限值": 205.0, "满足": worst["sigma"] <= 205.0},
+        "柱箍抗剪": {"值": worst["tau"], "限值": 120.0, "满足": worst["tau"] <= 120.0},
+        "柱箍挠度": {"值": worst["nu"], "限值": worst["lim"], "满足": worst["nu"] <= worst["lim"]},
+        "对拉螺栓": {"值": round(N_bolt, 2), "限值": bolt_cap, "满足": N_bolt <= bolt_cap},
+    }
+    return {
+        "参数": {"柱截面": f"{L}×{B}mm", "柱高": H, "次楞间距": sec_s,
+                 "柱箍间距": hoop_b, "对拉螺栓": f"M14×{bolts}根/边" if bolts == 1 else f"{bolts}根/边",
+                 "gamma0": gamma0, "t0_h": t0, "浇筑速度": pour_v},
+        "侧压力": {"F1": round(F1, 2), "F2": round(F2, 2), "G4k": round(G4k, 2),
+                   "S": round(S, 2), "Sk": round(Sk, 2)},
+        "面板": {"M_kNm": round(M_face, 3), "sigma": round(sig_face, 2),
+                 "nu": round(nu_face, 3), "lim": round(lim_face, 3)},
+        "次楞": {"q": round(q_sec, 2), "M_kNm": round(M_sec, 3), "sigma": round(sig_sec, 2),
+                 "V_kN": round(V_sec, 2), "tau": round(tau_sec, 2),
+                 "nu": round(nu_sec, 3), "lim": round(lim_sec, 3), "Rmax": round(R_sec, 2)},
+        "柱箍": hoop,
+        "对拉螺栓": {"N": round(N_bolt, 2), "容许拉力": bolt_cap},
+        "检查": checks,
+        "结论": "全部满足" if all(c["满足"] for c in checks.values()) else "存在不满足项，需调整方案",
+    }
+
+
+def calc_slab_formwork(p):
+    """楼板模板验算（范文附录 F 板模板一节 + 已核实的 1# 验算 §4.2）
+
+    口径：
+    - 荷载：G=g_board+24·t+1.1·t（t 为板厚 m；钢筋 1.1 按 1# 板口径，范文取 1.5）；
+      可变控制 q1=1.2G+1.4(Qk+κ·QDK)，永久控制 q2=1.35G+1.4·0.7(Qk+κ·QDK)，
+      q=max(q1,q2)；Qk=2.5，QDK=0.5（振捣/冲击），κ=1.1（范文值；
+      1# 板取振捣 2.0 更保守，见 formulas.md）。
+      挠度 qk=G+Qk（1# 口径，含施工荷载；范文挠度 qk 只取 G）。
+    - 面板：简支梁（范文），跨度=次楞间距；σ=γ0·M/W；ν=5·qk·l⁴/(384EI) ≤ l/250。
+    - 次楞：三跨连续梁，跨度=立杆横向间距 lb；M=0.1·q·l²；Vmax=0.6·q·l；
+      τ=γ0·V·S0/(I·b)；ν=0.677·qk·l⁴/(100EI)；Rmax=1.1·q·l。
+    - 主楞：木楞（范文，100×50 合并 2 根），三跨连续梁，跨度=立杆纵向间距 la；
+      线荷载取次楞线荷载（1# 近似）；σ=γ0·M/W；τ=γ0·V·S0/(I·b0)；ν 同次楞式。
+    - 立杆：顶部段 l01=1.155·1.215·(h+2a)，非顶部段 l02=1.155·1.951·h（范文 μ1/μ2）；
+      N 取可变/永久控制组合的最大值，非顶部另加立杆自重 1.2·0.15·H（1# 口径）；
+      σ=γ0·N/(φA)。可调托座：Rzmax=N_top ≤ 30kN。
+    - γ0 默认 1.1（范文板模板，安全等级 1 级）；全部承载力验算式均乘 γ0。
+    """
+    gamma0 = p.get("gamma0", 1.1)
+    t = p["slab_t"] / 1000
+    la, lb = p["slab_la"], p["slab_lb"]
+    h_step = p["slab_step"]
+    H_support = p["support_h"]
+    sec_s = p.get("sec_s", 300)
+    board_t = p.get("board_t", 18)
+    fm_board, E_board = p.get("fm_board", 15.0), p.get("E_board", 6000)
+    sec_w, sec_h = p.get("sec_w", 50), p.get("sec_h", 100)
+    fm_sec, E_sec = p.get("fm_sec", 13.0), p.get("E_sec", 9000)
+    main_w, main_h, main_n = p.get("main_w", 100), p.get("main_h", 50), p.get("main_n", 2)
+    fm_main, E_main = p.get("fm_main", 13.0), p.get("E_main", 9000)
+    g_board = p.get("g_board", 0.5)
+    gamma_c = p.get("gamma_c", 24.0)
+    gamma_s = p.get("gamma_s_slab", 1.1)
+    q_live = p.get("q_live", 2.5)
+    q_vib = p.get("q_vib", 0.5)
+    kappa = p.get("kappa", 1.1)
+    deflect_div = p.get("deflect_div", 250)
+    top_a = p.get("top_a", 0.3)
+    A_steel = STEEL["A"]
+
+    G = g_board + gamma_c * t + gamma_s * t
+    q1 = 1.2 * G + 1.4 * (q_live + kappa * q_vib)
+    q2 = 1.35 * G + 1.4 * 0.7 * (q_live + kappa * q_vib)
+    q = max(q1, q2)
+    qk = G + q_live
+
+    # 面板：简支梁，取 1m 宽板带，跨度=次楞间距
+    s_m = sec_s / 1000
+    M_face = q * s_m * s_m / 8
+    W_face = 1000 * board_t ** 2 / 6
+    I_face = 1000 * board_t ** 3 / 12
+    sig_face = gamma0 * M_face * 1e6 / W_face
+    nu_face = 5 * qk * sec_s ** 4 / (384 * E_board * I_face)
+    lim_face = sec_s / deflect_div
+
+    # 次楞：三跨连续梁，跨度=lb
+    q_sec = q * s_m
+    qk_sec = qk * s_m
+    M_sec = 0.1 * q_sec * lb * lb
+    W_sec = sec_w * sec_h ** 2 / 6
+    I_sec = sec_w * sec_h ** 3 / 12
+    S0_sec = sec_w * sec_h ** 2 / 8
+    sig_sec = gamma0 * M_sec * 1e6 / W_sec
+    V_sec = 0.6 * q_sec * lb
+    tau_sec = gamma0 * V_sec * 1000 * S0_sec / (I_sec * sec_w)
+    nu_sec = 0.677 * qk_sec * (lb * 1000) ** 4 / (100 * E_sec * I_sec)
+    lim_sec = lb * 1000 / deflect_div
+    R_sec = 1.1 * q_sec * lb
+    Rk_sec = 1.1 * qk_sec * lb
+
+    # 主楞：木楞合并 main_n 根，三跨连续梁，跨度=la
+    q_main = q_sec
+    qk_main = qk_sec
+    M_main = 0.1 * q_main * la * la
+    W_main = main_n * main_w * main_h ** 2 / 6
+    I_main = main_n * main_w * main_h ** 3 / 12
+    S0_main = main_n * main_w * main_h ** 2 / 8
+    b0_main = main_n * main_w
+    sig_main = gamma0 * M_main * 1e6 / W_main
+    V_main = 0.6 * q_main * la
+    tau_main = gamma0 * V_main * 1000 * S0_main / (I_main * b0_main)
+    nu_main = 0.677 * qk_main * (la * 1000) ** 4 / (100 * E_main * I_main)
+    lim_main = la * 1000 / deflect_div
+    R_main = 1.1 * q_main * la
+
+    # 立杆：顶部 / 非顶部
+    sec_self_area = (sec_w * sec_h / 1e6 * 5.0) / s_m   # 次楞自重面荷载 kN/m²（木方 5kN/m³）
+    G1k_top = g_board + sec_self_area
+    base = G1k_top + (gamma_c + gamma_s) * t
+    live = q_live + kappa * q_vib
+    N1 = 1.2 * base * la * lb + 1.4 * live * la * lb
+    N2 = 1.35 * base * la * lb + 1.4 * 0.7 * live * la * lb
+    N_top = max(N1, N2)
+    l01 = 1.155 * 1.215 * (h_step + 2 * top_a) * 1000
+    lam1 = l01 / STEEL["i"]
+    ph1 = phi_of(lam1)
+    sig_top = gamma0 * N_top * 1000 / (ph1 * A_steel)
+    G1k_nt = G1k_top + H_support * 0.15 / (la * lb)
+    base_nt = G1k_nt + (gamma_c + gamma_s) * t
+    N3 = 1.2 * base_nt * la * lb + 1.4 * live * la * lb
+    N4 = 1.35 * base_nt * la * lb + 1.4 * 0.7 * live * la * lb
+    N_nt = max(N3, N4)
+    l02 = 1.155 * 1.951 * h_step * 1000
+    lam2 = l02 / STEEL["i"]
+    ph2 = phi_of(lam2)
+    sig_nt = gamma0 * N_nt * 1000 / (ph2 * A_steel)
+
+    checks = {
+        "面板抗弯": {"值": round(sig_face, 2), "限值": fm_board, "满足": sig_face <= fm_board},
+        "面板挠度": {"值": round(nu_face, 3), "限值": round(lim_face, 3), "满足": nu_face <= lim_face},
+        "次楞抗弯": {"值": round(sig_sec, 2), "限值": fm_sec, "满足": sig_sec <= fm_sec},
+        "次楞抗剪": {"值": round(tau_sec, 2), "限值": 2.0, "满足": tau_sec <= 2.0},
+        "次楞挠度": {"值": round(nu_sec, 3), "限值": round(lim_sec, 3), "满足": nu_sec <= lim_sec},
+        "主楞抗弯": {"值": round(sig_main, 2), "限值": fm_main, "满足": sig_main <= fm_main},
+        "主楞抗剪": {"值": round(tau_main, 2), "限值": 1.4, "满足": tau_main <= 1.4},
+        "主楞挠度": {"值": round(nu_main, 3), "限值": round(lim_main, 3), "满足": nu_main <= lim_main},
+        "立杆顶部稳定": {"值": round(sig_top, 1), "限值": 205.0, "满足": sig_top <= 205.0},
+        "立杆非顶部稳定": {"值": round(sig_nt, 1), "限值": 205.0, "满足": sig_nt <= 205.0},
+        "可调托座": {"值": round(N_top, 2), "限值": 30.0, "满足": N_top <= 30.0},
+    }
+    return {
+        "参数": {"板厚": p["slab_t"], "板格": f"{p.get('slab_L', '')}×{p.get('slab_B', '')}m",
+                 "支架高": H_support, "立杆间距": f"{la}×{lb}m", "步距": h_step,
+                 "次楞间距": sec_s, "gamma0": gamma0},
+        "荷载": {"G": round(G, 3), "q1_可变控制": round(q1, 3), "q2_永久控制": round(q2, 3),
+                 "q": round(q, 3), "qk": round(qk, 3)},
+        "面板": {"M_kNm": round(M_face, 4), "sigma": round(sig_face, 2),
+                 "nu": round(nu_face, 3), "lim": round(lim_face, 3)},
+        "次楞": {"q": round(q_sec, 3), "M_kNm": round(M_sec, 4), "sigma": round(sig_sec, 2),
+                 "V_kN": round(V_sec, 3), "tau": round(tau_sec, 2),
+                 "nu": round(nu_sec, 3), "lim": round(lim_sec, 3),
+                 "Rmax": round(R_sec, 3), "Rkmax": round(Rk_sec, 3)},
+        "主楞": {"q": round(q_main, 3), "M_kNm": round(M_main, 4), "sigma": round(sig_main, 2),
+                 "V_kN": round(V_main, 3), "tau": round(tau_main, 2),
+                 "nu": round(nu_main, 3), "lim": round(lim_main, 3), "Rmax": round(R_main, 3)},
+        "立杆": {"N_top": round(N_top, 2), "l01": round(l01), "lambda1": round(lam1, 1),
+                 "phi1": round(ph1, 3), "sig_top": round(sig_top, 1),
+                 "N_nontop": round(N_nt, 2), "l02": round(l02), "lambda2": round(lam2, 1),
+                 "phi2": round(ph2, 3), "sig_nontop": round(sig_nt, 1)},
         "检查": checks,
         "结论": "全部满足" if all(c["满足"] for c in checks.values()) else "存在不满足项，需调整方案",
     }
@@ -288,11 +637,21 @@ def main():
         sys.exit(1)
     with open(sys.argv[1], encoding="utf-8") as f:
         p = json.load(f)
+    # 城市字段下传：calc_scaffold 只拿到 scaffold 子字典，顶层 city 须先注入（v1.1 bug 修复）
+    sc_p = dict(p["scaffold"]) if p.get("scaffold") else None
+    if sc_p is not None:
+        sc_p["city"] = p.get("city", "")
     results = {
         "project": p["project"],
         "city": p.get("city", ""),
-        "scaffold": calc_scaffold(p["scaffold"]) if p.get("do_scaffold", True) else None,
+        # 纵横水平杆与扣件抗滑移随脚手架一起算（v1.2 新增；只做加法，老项不动）
+        "scaffold": calc_scaffold(sc_p) if p.get("do_scaffold", True) and sc_p else None,
+        "scaffold_rails": (calc_scaffold_rails(sc_p)
+                           if p.get("do_scaffold", True) and sc_p and p.get("do_rails", True) else None),
         "formwork": calc_formwork(p["formwork"]) if p.get("do_formwork", True) else None,
+        # 柱/板模板：只有 params 里给了对应小节才算；1# 示例参数没有这两节，回归不受影响
+        "column_formwork": calc_column_formwork(p["column_formwork"]) if p.get("column_formwork") else None,
+        "slab_formwork": calc_slab_formwork(p["slab_formwork"]) if p.get("slab_formwork") else None,
         "beam": calc_continuous_beam(p["beam"]) if p.get("do_beam", True) else None,
     }
     with open(sys.argv[2], "w", encoding="utf-8") as f:
@@ -300,8 +659,14 @@ def main():
     print("计算完成 ->", sys.argv[2])
     if results["scaffold"]:
         print("脚手架:", results["scaffold"]["结论"])
+    if results["scaffold_rails"]:
+        print("纵横水平杆/扣件:", results["scaffold_rails"]["结论"])
     if results["formwork"]:
-        print("模板:", results["formwork"]["结论"])
+        print("梁模板:", results["formwork"]["结论"])
+    if results["column_formwork"]:
+        print("柱模板:", results["column_formwork"]["结论"])
+    if results["slab_formwork"]:
+        print("板模板:", results["slab_formwork"]["结论"])
     if results["beam"]:
         print("三跨梁 Rmax(基本组合):", results["beam"]["反力"]["基本组合_中间支座Rmax"], "kN")
 
